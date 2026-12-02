@@ -19,10 +19,15 @@ jobs:
         run: |
           TOOLCHAIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           "$TOOLCHAIN/armv7a-linux-androideabi24-clang" \
-            -O2 -Wall -Wextra \
-            -o lmk_engine \
-            src/lmk_engine.c \
-            -lm
+          -O3 \
+          -flto \
+          -fomit-frame-pointer \
+          -ffunction-sections \
+          -fdata-sections \
+          -Wall -Wextra \
+          -Wl,--gc-sections \
+          -o lmk_engine
+          -lm
 
       - name: Package
         run: |
