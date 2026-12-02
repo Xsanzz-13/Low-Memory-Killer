@@ -254,6 +254,8 @@ static const char * const SERVICE_EXEMPT[] = {
 static volatile sig_atomic_t g_running = 1;
 static volatile sig_atomic_t g_shutdown_signal = 0;
 static bool          g_zram_active  = false;
+/* ZRAM device ownership is opt-in. OFF keeps existing ZRAM intact and read-only. */
+static bool          g_zram_manage  = false;
 static char          g_zram_dev[128] = {0};
 static char          g_zram_sys[128] = {0};
 static long          g_total_ram_kb  = 0;
@@ -1006,6 +1008,10 @@ static bool zram_sysfs_wr(const char *sys, const char *attr, const char *val) {
 
 /* Configure compression before disksize after every reset; algorithm and stream count are best-effort, a disksize failure aborts bring-up. */
 static bool zram_configure(long target_bytes) {
+    if (!g_zram_manage) {
+        logw("ZRAM: configure refused because zram_manage=0");
+        return false;
+    }
     int cpus = (int)sysconf(_SC_NPROCESSORS_CONF);
     if (cpus < 1) cpus = 4;
     char streams[16];
@@ -1035,7 +1041,8 @@ static long zram_orig_data_kb(long *compr_kb_out) {
     return (long)(orig / 1024);
 }
 
-static bool zram_find(char *dev, size_t dsz, char *sys, size_t ssz) {
+static bool zram_find(char *dev, size_t dsz, char *sys, size_t ssz,
+                         bool allow_load) {
     static const char * const C[] = {"/dev/block/zram0","/dev/zram0",NULL};
     for (int i = 0; C[i]; i++) {
         struct stat st;
@@ -1046,6 +1053,8 @@ static bool zram_find(char *dev, size_t dsz, char *sys, size_t ssz) {
             return true;
         }
     }
+    /* Monitoring mode must never load/create a ZRAM device as a side effect. */
+    if (!allow_load) return false;
     if (system("modprobe zram 2>/dev/null") == 0) {
         struct stat st;
         for (int w = 0; w < 10; w++) {
@@ -1396,6 +1405,10 @@ static void cpu_track_sample(double *self_pct_out, double *kswapd_pct_out) {
 
 /* Shared bring-up: reset, configure, mkswap, swapon, then verify in /proc/swaps; never resets a device already swapped on. */
 static bool zram_bring_up(long target_bytes, const char *who) {
+    if (!g_zram_manage) {
+        logw("%s: bring-up refused because zram_manage=0", who);
+        return false;
+    }
     if (zram_is_active_in_proc_swaps()) {
         logi("%s: device already swapped on — skipping reset", who);
         return true;
@@ -1456,6 +1469,13 @@ static bool zram_bring_up_synced(long target_bytes, const char *who) {
 
 static void zram_setup(void) {
     if (!g_zram_dev[0] || !g_zram_sys[0]) return;
+    if (!g_zram_manage) {
+        g_zram_active = zram_is_active_in_proc_swaps();
+        g_zram_needs_resize = false;
+        logi("ZRAM: management OFF — adopting existing state; no size, reset, "
+             "algorithm, swapoff or swapon changes");
+        return;
+    }
     if (g_total_ram_kb <= 0) {
         MemInfo mi;
         if (read_meminfo(&mi) != 0 || mi.total_kb <= 0) {
@@ -1530,7 +1550,8 @@ typedef enum {
     ZC_GATE_SKIPPED,      /* avail_kb safety gate refused (not an error)  */
     ZC_SWAPOFF_FAILED,    /* could not swapoff; device left as it was     */
     ZC_BRINGUP_FAILED,    /* swapoff done, bring-up + recovery failed     */
-    ZC_MEMINFO_FAILED     /* no valid memory snapshot: refused, fail closed */
+    ZC_MEMINFO_FAILED,    /* no valid memory snapshot: refused, fail closed */
+    ZC_MANAGEMENT_OFF     /* ZRAM owner is disabled in config              */
 } ZramCycleResult;
 
 static const char *zram_cycle_result_str(ZramCycleResult r) {
@@ -1541,12 +1562,17 @@ static const char *zram_cycle_result_str(ZramCycleResult r) {
     case ZC_SWAPOFF_FAILED: return "swapoff failed";
     case ZC_BRINGUP_FAILED: return "bring-up/recovery failed";
     case ZC_MEMINFO_FAILED: return "memory snapshot invalid";
+    case ZC_MANAGEMENT_OFF: return "zram_manage=0 (ZRAM management disabled)";
     }
     return "unknown";
 }
 
 /* Full cycle: swapoff, then bring-up with bounded recovery; g_zram_active is re-derived from /proc/swaps after every stage. */
 static ZramCycleResult zram_cycle(bool bypass_gate) {
+    if (!g_zram_manage) {
+        logi("ZRAMcycle: skipped — zram_manage=0");
+        return ZC_MANAGEMENT_OFF;
+    }
     if (!g_zram_dev[0]) return ZC_NOT_ACTIVE;
     /* Never trust the cached flag: derive it from /proc/swaps. */
     g_zram_active = zram_is_active_in_proc_swaps();
@@ -1615,6 +1641,7 @@ static time_t g_zram_resize_deferred_since = 0;
 static time_t g_zram_resize_defer_log_t = 0;
 static bool   g_zram_resize_stuck_warned = false;
 static void zram_try_deferred_resize(MemInfo *mi) {
+    if (!g_zram_manage) return;
     if (!g_zram_active || !g_zram_dev[0] || !g_zram_sys[0]) return;
 
     ZramInfo z; zram_read_stats(&z);
@@ -5615,7 +5642,12 @@ static void signal_handler(int sig) {
 static void log_startup_banner(void) {
     logi("══════════════════════════════════════");
     logi("  LMK Engine %s by %s", LMK_VERSION, LMK_AUTHOR);
-    logi("  ZRAM target %d%% of RAM", ZRAM_SIZE_PCT);
+    logi("  ZRAM manage: %s (default OFF; config zram_manage=1 enables ownership)",
+         g_zram_manage ? "ON" : "OFF — preserve externally configured ZRAM");
+    if (g_zram_manage)
+        logi("  ZRAM target %d%% of RAM", ZRAM_SIZE_PCT);
+    else
+        logi("  ZRAM: monitor/pressure handling retained; device configuration is untouched");
     logi("  ZRAM stages: warn>%d%% trim>%d%% stuck>%d%% crit>%d%%",
          ZRAM_WARN_PCT, ZRAM_TRIM_PCT, ZRAM_STUCK_PCT, ZRAM_CRIT_PCT);
 
@@ -5685,10 +5717,18 @@ static void daemon_init(void) {
     psi_monitor_init();
     lmkd_minfree_cleanup();
 
-    if (zram_find(g_zram_dev, sizeof(g_zram_dev), g_zram_sys, sizeof(g_zram_sys))) {
-        zram_setup();
+    if (zram_find(g_zram_dev, sizeof(g_zram_dev), g_zram_sys, sizeof(g_zram_sys),
+                  g_zram_manage)) {
+        if (g_zram_manage) {
+            zram_setup();
+        } else {
+            g_zram_active = zram_is_active_in_proc_swaps();
+            g_zram_needs_resize = false;
+            logi("ZRAM: management OFF — monitoring existing device only; "
+                 "no size/reset/algorithm/swapoff/swapon operations");
+        }
     } else {
-        logw("ZRAM: no device found – running without ZRAM management");
+        logw("ZRAM: no existing device found — continuing without ZRAM metrics");
     }
 
     pin_kswapd_to_little_cores();
@@ -5864,7 +5904,7 @@ static void handle_zram_stage_management(ProcInfo *tbl, int cnt,
         }
     }
 
-    if (z->used_pct >= ZRAM_CRIT_PCT) {
+    if (g_zram_manage && z->used_pct >= ZRAM_CRIT_PCT) {
         if ((now - *last_zram_cycle) > 300) {
             long need_kb = z->orig_data_kb + ZRAM_CYCLE_MARGIN_KB;
             bool can_cycle = (mi->avail_kb >= need_kb);
@@ -5925,6 +5965,33 @@ static void ram_pressure_and_adapt(ProcInfo *tbl, int cnt,
 
 /* LMKD PSI tuning is opt-in (persist.lmk.psitune=1 or psitune=1 in /data/adb/lmk_engine.conf): forcing 200ms and restarting lmkd changes system kill behavior on every boot. */
 #define LMK_CONF_FILE "/data/adb/lmk_engine.conf"
+
+static bool zram_manage_enabled(void) {
+    FILE *f = fopen(LMK_CONF_FILE, "r");
+    if (!f) return false;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n"); if (nl) *nl = 0;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *name = line;
+        char *value = eq + 1;
+        while (*name && isspace((unsigned char)*name)) name++;
+        while (*value && isspace((unsigned char)*value)) value++;
+        char *end = name + strlen(name);
+        while (end > name && isspace((unsigned char)end[-1])) *--end = 0;
+        end = value + strlen(value);
+        while (end > value && isspace((unsigned char)end[-1])) *--end = 0;
+        if (strcmp(name, "zram_manage") == 0) {
+            bool enabled = (strcmp(value, "1") == 0);
+            fclose(f);
+            return enabled;
+        }
+    }
+    fclose(f);
+    return false;
+}
 
 static bool config_flag_enabled(const char *key) {
     /* Config file first (simple key=1 lines), then the system property. */
@@ -6527,7 +6594,7 @@ static void print_status(void) {
     if (read_meminfo(&mi) != 0) { printf("Failed to read memory info\n"); return; }
 
     char dev[128] = {0}, sys[128] = {0};
-    bool zram_found = zram_find(dev, sizeof(dev), sys, sizeof(sys));
+    bool zram_found = zram_find(dev, sizeof(dev), sys, sizeof(sys), false);
     ZramInfo z;
     if (zram_found) {
 
@@ -6586,6 +6653,7 @@ static void print_status(void) {
                 printf("  Sys uptime : %ldm %lds\n", sm, su);
         }
     }
+    printf("  ZRAM manage: %s\n", g_zram_manage ? "ON" : "OFF (preserve existing ZRAM)");
     printf("  RAM total  : %ld MB\n", mi.total_kb / 1024);
     printf("  RAM avail  : %ld MB (%d%%)\n", mi.avail_kb / 1024, mi.avail_pct);
     printf("  RAM free   : %ld MB (%d%%)\n", mi.free_kb  / 1024, mi.free_pct);
@@ -6745,6 +6813,10 @@ static void usage(const char *prog) {
 "  %s --delswap       remove file swap\n"
 "\n"
 "Options (opt-in, default OFF):\n"
+"  zram_manage — set zram_manage=1 in /data/adb/lmk_engine.conf to\n"
+"             let the engine initialize, resize and cycle ZRAM. OFF\n"
+"             preserves existing size/algorithm/swap state while\n"
+"             keeping ZRAM monitoring and pressure handling active.\n"
 "  PSItune  — set persist.lmk.psitune=1 or psitune=1 in\n"
 "             /data/adb/lmk_engine.conf to let the daemon tune\n"
 "             ro.lmk.psi_partial_stall_ms=200 and restart lmkd\n"
@@ -6758,6 +6830,7 @@ static void usage(const char *prog) {
 /* Main */
 int main(int argc, char *argv[]) {
     if (argc < 2) { usage(argv[0]); return 0; }
+    g_zram_manage = zram_manage_enabled(); /* opt-in; default OFF */
     const char *cmd = argv[1];
 
     if (!strcmp(cmd, "--features")) {
@@ -6869,6 +6942,11 @@ int main(int argc, char *argv[]) {
     if (!strcmp(cmd, "--status"))  { print_status(); return 0; }
 
     if (!strcmp(cmd, "--force-zram-cycle")) {
+        if (!g_zram_manage) {
+            fprintf(stderr, "Refused: ZRAM management is OFF. Set zram_manage=1 in %s and restart before cycling\n",
+                    LMK_CONF_FILE);
+            return 5;
+        }
         /* Exit codes: 0 cycled + verified, 1 failure / inactive / not
          * found / bad usage, 3 refused by the avail_kb safety gate,
          * 4 refused because a daemon or another ZRAM operation is active. */
@@ -6907,7 +6985,7 @@ int main(int argc, char *argv[]) {
         if (read_meminfo(&mi) != 0) { fprintf(stderr, "Failed to read meminfo\n"); return 1; }
         g_total_ram_kb = mi.total_kb;
         char dev[128] = {0}, sys[128] = {0};
-        if (!zram_find(dev, sizeof(dev), sys, sizeof(sys))) {
+        if (!zram_find(dev, sizeof(dev), sys, sizeof(sys), true)) {
             fprintf(stderr, "No ZRAM device found (neither /dev/block/zram0 nor "
                             "/dev/zram0 exists and the zram module could not be loaded)\n");
             return 1;
