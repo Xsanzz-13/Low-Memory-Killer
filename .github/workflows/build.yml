@@ -15,19 +15,34 @@ jobs:
         with:
           packages: "ndk;27.2.12479018"
 
-      - name: Build
+      - name: Build ARMv7 binary
+        shell: bash
         run: |
-          TOOLCHAIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          "$TOOLCHAIN/armv7a-linux-androideabi24-clang" \
-          -O3 \
-          -flto \
-          -fomit-frame-pointer \
-          -ffunction-sections \
-          -fdata-sections \
-          -Wall -Wextra \
-          -Wl,--gc-sections \
-          -o lmk_engine
-          -lm
+          set -euo pipefail
+
+          NDK="${ANDROID_HOME}/ndk/27.2.12479018"
+          TOOLCHAIN="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="${TOOLCHAIN}/armv7a-linux-androideabi24-clang"
+          READELF="${TOOLCHAIN}/llvm-readelf"
+
+          test -x "$CC"
+          test -x "$READELF"
+
+          "$CC" \
+            -O3 \
+            -flto \
+            -fomit-frame-pointer \
+            -ffunction-sections \
+            -fdata-sections \
+            -Wall -Wextra \
+            -Wl,--gc-sections \
+            -o lmk_engine \
+            src/lmk_engine.c \
+            -lm
+
+          "$READELF" -h lmk_engine
+          "$READELF" -h lmk_engine | grep -Eq 'Class:[[:space:]]+ELF32'
+          "$READELF" -h lmk_engine | grep -Eq 'Machine:[[:space:]]+ARM'
 
       - name: Package
         run: |
